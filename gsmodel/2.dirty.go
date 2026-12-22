@@ -1,66 +1,82 @@
 package gsmodel
 
-type dirtyParentFunc func(dirtyIdx any)
+// 字段掩码和列表下标直接存入 slot，映射通过 mapEntry 保存具体类型的键。
+type dirtyParent interface {
+	link() *parentLink
+	markChild(uint64)
+}
 
-func (f dirtyParentFunc) Invoke(dirtyIdx any) {
-	if f != nil {
-		f(dirtyIdx)
+type parentLink struct {
+	parent dirtyParent
+	slot   uint64
+}
+
+func (p *parentLink) link() *parentLink { return p }
+
+func (p *parentLink) attach(next parentLink) {
+	if p.parent != nil {
+		panic("model 已有父节点，请先移除")
+	}
+	// 比较内嵌链接的地址，兼容通过 DirtyModel 嵌入的不同模型类型。
+	for ancestor := next.parent; ancestor != nil; {
+		link := ancestor.link()
+		if link == p {
+			panic("model 不能形成循环引用")
+		}
+		ancestor = link.parent
+	}
+	*p = next
+}
+
+func (p *parentLink) detach() { *p = parentLink{} }
+
+func (p *parentLink) propagate() {
+	if p.parent != nil {
+		p.parent.markChild(p.slot)
 	}
 }
 
-// DirtyModel ------------------dirtyModel脏标记
 type DirtyModel struct {
-	dirty            uint64
-	inParentDirtyIdx any
-	dirtyParent      dirtyParentFunc
+	parentLink
+	dirty, replaced uint64
 }
 
-// SetParent 设置父节点
-func (s *DirtyModel) SetParent(idx any, dirtyParentFunc dirtyParentFunc) {
-	if s == nil {
-		return
-	}
-	if s.dirtyParent != nil {
-		panic("model被重复设置了父节点,请先从老节点移除")
-	}
-	s.inParentDirtyIdx = idx
-	s.dirtyParent = dirtyParentFunc
-}
+func (s *DirtyModel) IsDirty() bool { return s != nil && s.dirty != 0 }
 
-// IsDirty 是否为脏
-func (s *DirtyModel) IsDirty() bool {
-	if s == nil {
-		return false
-	}
-	return s.dirty > 0
-}
-
-// CleanDirty 清除脏标记
+// CleanDirty 只清理当前 DirtyModel 自身的脏位；请调用生成模型自身的 CleanDirty 以清理子树。
 func (s *DirtyModel) CleanDirty() {
-	if s == nil {
-		return
-	}
-	d := s.dirty
-	if d == 0 {
-		return
-	} else {
-		s.dirty = 0
+	if s != nil {
+		s.dirty, s.replaced = 0, 0
 	}
 }
+func (s *DirtyModel) markChild(mask uint64) { s.UpdateDirty(mask) }
 
-// UpdateDirty 脏标记更新
-func (s *DirtyModel) UpdateDirty(tn any) {
-	n := uint64(tn.(int))
-	if s.dirty&n == n {
+func (s *DirtyModel) UpdateDirty(mask uint64) {
+	if s.dirty&mask == mask {
 		return
 	}
-	s.dirty |= n
-	if s.dirtyParent != nil {
-		s.dirtyParent.Invoke(s.inParentDirtyIdx)
-	}
+	s.dirty |= mask
+	s.propagate()
 }
+func (s *DirtyModel) GetDirty() uint64            { return s.dirty }
+func (s *DirtyModel) IsReplaced(mask uint64) bool { return s.replaced&mask != 0 }
 
-// GetDirty 获取脏值
-func (s *DirtyModel) GetDirty() uint64 {
-	return s.dirty
+// ReplaceChild 先绑定新节点，避免绑定失败时破坏旧关系。
+func (s *DirtyModel) ReplaceChild[V any, T interface {
+	*V
+	iDirtyModel
+}](slot *T, value T, mask uint64) {
+	// nil → nil 也表示显式清除，部分加载的模型仍需写入 null 或 $unset。
+	if *slot == value && value != nil {
+		return
+	}
+	if value != nil {
+		value.attach(parentLink{parent: s, slot: mask})
+	}
+	if *slot != nil {
+		(*slot).detach()
+	}
+	*slot = value
+	s.replaced |= mask
+	s.UpdateDirty(mask)
 }

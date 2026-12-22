@@ -5,18 +5,24 @@ import (
 	"fmt"
 	"maps"
 
-	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/bsontype"
 )
+
+// MapKey 支持整数和字符串，以及底层类型为这些类型的自定义键。
+type MapKey interface {
+	~int | ~int8 | ~int16 | ~int32 | ~int64 |
+		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~string
+}
 
 // AMap ----------------------------------AMap-------------------------------------
 // AMap map的包装
 // @K key的类型
 // @V value的类型
-type AMap[K int | uint | int8 | uint8 | int16 | uint16 | int32 | uint32 | int64 | uint64 | string, V any] struct {
+type AMap[K MapKey, V any] struct {
 	data map[K]V `bson:"map"`
 }
 
-func NewAMap[K int | uint | int8 | uint8 | int16 | uint16 | int32 | uint32 | int64 | uint64 | string, V any]() *AMap[K, V] {
+func NewAMap[K MapKey, V any]() *AMap[K, V] {
 	ret := &AMap[K, V]{}
 	ret.init()
 	return ret
@@ -54,6 +60,9 @@ func (s *AMap[K, V]) Set(k K, v V) {
 	if s == nil {
 		panic("map is nil")
 	}
+	if s.data == nil {
+		s.init()
+	}
 	s.data[k] = v
 }
 
@@ -85,12 +94,15 @@ func (s *AMap[K, V]) Range(f func(K, V) bool) {
 
 // String toString
 func (s *AMap[K, V]) String() string {
+	if s == nil {
+		return "<nil>"
+	}
 	return fmt.Sprintf("%v", s.data)
 }
 
 // MarshalJSON json序列化
-func (s *AMap[K, V]) MarshalJSON() ([]byte, error) {
-	return json.Marshal(s.data)
+func (s AMap[K, V]) MarshalJSON() ([]byte, error) {
+	return json.Marshal(mapData(s.data))
 }
 
 // UnmarshalJSON json反序列化
@@ -106,16 +118,18 @@ func (s *AMap[K, V]) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// MarshalBSON bson序列化
-func (s *AMap[K, V]) MarshalBSON() ([]byte, error) {
-	_, data, err := bson.MarshalValue(s.data)
-	return data, err
+// ProxyBSON 将映射交给驱动，兼容顶层文档及嵌套的 null。
+func (s AMap[K, V]) ProxyBSON() (any, error) {
+	return mapData(s.data), nil
 }
 
-// UnmarshalBSON bson反序列化
 func (s *AMap[K, V]) UnmarshalBSON(data []byte) error {
-	var m map[K]V
-	if err := bson.UnmarshalValue(bson.TypeEmbeddedDocument, data, &m); err != nil {
+	return s.UnmarshalBSONValue(bsontype.EmbeddedDocument, data)
+}
+
+func (s *AMap[K, V]) UnmarshalBSONValue(kind bsontype.Type, data []byte) error {
+	m, err := decodeBSON[map[K]V](kind, data)
+	if err != nil {
 		return err
 	}
 	s.init()

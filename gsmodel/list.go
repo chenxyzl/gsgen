@@ -3,7 +3,9 @@ package gsmodel
 import (
 	"encoding/json"
 	"fmt"
+
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/bsontype"
 )
 
 // AList ----------------------AList-----------------------
@@ -42,7 +44,7 @@ func (s *AList[T]) Get(idx int) T {
 		panic("AList is nil")
 	}
 	l := s.Len()
-	if idx >= l {
+	if idx < 0 || idx >= l {
 		panic(fmt.Sprintf("AList get idx out of range, len:%d|idx:%d", l, idx))
 	}
 	return s.data[idx]
@@ -74,7 +76,7 @@ func (s *AList[T]) Remove(idx int) {
 		panic("AList is nil")
 	}
 	l := s.Len()
-	if idx >= l {
+	if idx < 0 || idx >= l {
 		panic(fmt.Sprintf("AList remove idx out of range, len:%d|idx:%d", l, idx))
 	}
 	s.data = append(s.data[0:idx], s.data[idx+1:]...)
@@ -97,12 +99,15 @@ func (s *AList[T]) Range(f func(idx int, v T) bool) {
 
 // String toString
 func (s *AList[T]) String() string {
+	if s == nil {
+		return "<nil>"
+	}
 	return fmt.Sprintf("%v", s.data)
 }
 
 // MarshalJSON json序列化
-func (s *AList[T]) MarshalJSON() ([]byte, error) {
-	return json.Marshal(s.data)
+func (s AList[T]) MarshalJSON() ([]byte, error) {
+	return json.Marshal(listData(s.data))
 }
 
 // UnmarshalJSON json反序列化
@@ -118,16 +123,15 @@ func (s *AList[T]) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// MarshalBSON bson序列化
-func (s *AList[T]) MarshalBSON() ([]byte, error) {
-	_, data, err := bson.MarshalValue(s.data)
-	return data, err
+// MarshalBSONValue bson序列化。值接收者让非指针列表值也走数组编码，nil 指针由驱动处理。
+func (s AList[T]) MarshalBSONValue() (bsontype.Type, []byte, error) {
+	return bson.MarshalValue(listData(s.data))
 }
 
-// UnmarshalBSON bson反序列化
-func (s *AList[T]) UnmarshalBSON(data []byte) error {
-	var list []T
-	if err := bson.UnmarshalValue(bson.TypeArray, data, &list); err != nil {
+// UnmarshalBSONValue bson反序列化
+func (s *AList[T]) UnmarshalBSONValue(kind bsontype.Type, data []byte) error {
+	list, err := decodeBSON[[]T](kind, data)
+	if err != nil {
 		return err
 	}
 	s.init()

@@ -3,17 +3,20 @@ package gsmodel
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
+
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/bsontype"
 )
 
 // DList ----------------------DList-----------------------
 type DList[T any] struct {
 	data []T `bson:"data"`
 	//
-	dirty            map[uint64]bool
-	dirtyAll         bool
-	inParentDirtyIdx any
-	dirtyParent      dirtyParentFunc
+	dirty    map[uint64]bool
+	dirtyAll bool
+	parentLink
 }
 
 func NewDList[T any]() *DList[T] {
@@ -22,6 +25,9 @@ func NewDList[T any]() *DList[T] {
 	return ret
 }
 func (s *DList[T]) init() {
+	for _, v := range s.data {
+		detachChild(v)
+	}
 	s.data = make([]T, 0)
 	s.dirty = make(map[uint64]bool)
 }
@@ -39,6 +45,9 @@ func (s *DList[T]) Clean() {
 	if s == nil || len(s.data) == 0 {
 		return
 	}
+	for _, v := range s.data {
+		detachChild(v)
+	}
 	s.data = make([]T, 0)
 	s.updateDirtyAll()
 }
@@ -49,7 +58,7 @@ func (s *DList[T]) Get(idx int) T {
 		panic("DList is nil")
 	}
 	l := s.Len()
-	if idx >= l {
+	if idx < 0 || idx >= l {
 		panic(fmt.Sprintf("DList get idx out of range, len:%d|idx:%d", l, idx))
 	}
 	return s.data[idx]
@@ -65,9 +74,11 @@ func (s *DList[T]) Set(idx uint64, v T) {
 		panic(fmt.Sprintf("DList set idx out of range, len:%d|idx:%d", l, idx))
 	}
 	//
-	checkSetParent(v, idx, s.updateDirty)
+	if !swapChild(child(s.data[idx]), child(v), parentLink{parent: s, slot: idx}) {
+		return
+	}
 	s.data[idx] = v
-	s.updateDirty(idx)
+	s.markChild(idx)
 }
 
 // Append 追加
@@ -75,12 +86,17 @@ func (s *DList[T]) Append(vs ...T) {
 	if s == nil {
 		panic("DList is nil")
 	}
+	if s.dirty == nil {
+		s.init()
+	}
 	for _, v := range vs {
 		idx := uint64(s.Len())
 		//
-		checkSetParent(v, idx, s.updateDirty)
+		if d := child(v); d != nil {
+			d.attach(parentLink{parent: s, slot: idx})
+		}
 		s.data = append(s.data, v)
-		s.updateDirty(idx)
+		s.markChild(idx)
 	}
 }
 
@@ -90,10 +106,16 @@ func (s *DList[T]) Remove(idx int) {
 		panic("DList is nil")
 	}
 	l := s.Len()
-	if idx >= l {
+	if idx < 0 || idx >= l {
 		panic(fmt.Sprintf("DList remove idx out of range, len:%d|idx:%d", l, idx))
 	}
-	s.data = append(s.data[0:idx], s.data[idx+1:]...)
+	detachChild(s.data[idx])
+	s.data = slices.Delete(s.data, idx, idx+1)
+	for i := idx; i < len(s.data); i++ {
+		if d := child(s.data[i]); d != nil {
+			d.link().slot = uint64(i)
+		}
+	}
 	s.updateDirtyAll()
 }
 
@@ -112,18 +134,6 @@ func (s *DList[T]) Range(f func(idx int, v T) bool) {
 	}
 }
 
-// SetParent 设置父节点
-func (s *DList[T]) SetParent(idx any, dirtyParentFunc dirtyParentFunc) {
-	if s == nil {
-		return
-	}
-	if s.dirtyParent != nil {
-		panic("model被重复设置了父节点,请先从老节点移除")
-	}
-	s.inParentDirtyIdx = idx
-	s.dirtyParent = dirtyParentFunc
-}
-
 // IsDirty 是否为脏
 func (s *DList[T]) IsDirty() bool {
 	if s == nil {
@@ -137,25 +147,16 @@ func (s *DList[T]) CleanDirty() {
 	if s == nil {
 		return
 	}
-	//仅当元素本身是脏模型时才需要下钻清理(基本类型的T不实现iDirtyModel,不能强转)
-	var zero T
-	if _, ok := any(zero).(iDirtyModel); ok {
-		if s.dirtyAll {
-			s.Range(func(idx int, v T) bool {
-				if dm, ok := any(v).(iDirtyModel); ok {
-					dm.CleanDirty()
-				}
-				return true
-			})
-		} else {
-			l := s.Len()
-			for idx := range s.dirty {
-				if int(idx) >= l {
-					continue
-				}
-				if dm, ok := any(s.data[idx]).(iDirtyModel); ok {
-					dm.CleanDirty()
-				}
+	if s.dirtyAll {
+		for _, v := range s.data {
+			if d := child(v); d != nil && d.IsDirty() {
+				d.CleanDirty()
+			}
+		}
+	} else {
+		for k := range s.dirty {
+			if d := child(s.data[k]); d != nil && d.IsDirty() {
+				d.CleanDirty()
 			}
 		}
 	}
@@ -164,17 +165,14 @@ func (s *DList[T]) CleanDirty() {
 	clear(s.dirty)
 }
 
-// updateDirty 标记脏
-func (s *DList[T]) updateDirty(a any) {
-	n := a.(uint64)
+// markChild 标记脏
+func (s *DList[T]) markChild(n uint64) {
 	//如果已经allDirty了就不用管了
 	if s.dirtyAll || s.dirty[n] {
 		return
 	}
 	s.dirty[n] = true
-	if s.dirtyParent != nil {
-		s.dirtyParent.Invoke(s.inParentDirtyIdx)
-	}
+	s.propagate()
 }
 
 // updateDirtyAll 标记所有都为脏
@@ -183,19 +181,20 @@ func (s *DList[T]) updateDirtyAll() {
 		return
 	}
 	s.dirtyAll = true
-	if s.dirtyParent != nil {
-		s.dirtyParent.Invoke(s.inParentDirtyIdx)
-	}
+	s.propagate()
 }
 
 // String toString
 func (s *DList[T]) String() string {
+	if s == nil {
+		return "<nil>"
+	}
 	return fmt.Sprintf("%v", s.data)
 }
 
 // MarshalJSON json序列化
-func (s *DList[T]) MarshalJSON() ([]byte, error) {
-	return json.Marshal(s.data)
+func (s DList[T]) MarshalJSON() ([]byte, error) {
+	return json.Marshal(listData(s.data))
 }
 
 // UnmarshalJSON json反序列化
@@ -205,25 +204,26 @@ func (s *DList[T]) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	s.init()
+	s.updateDirtyAll()
 	for _, v := range list {
 		s.Append(v)
 	}
 	return nil
 }
 
-// MarshalBSON bson序列化
-func (s *DList[T]) MarshalBSON() ([]byte, error) {
-	_, data, err := bson.MarshalValue(s.data)
-	return data, err
+// MarshalBSONValue bson序列化。值接收者让非指针列表值也走数组编码，nil 指针由驱动处理。
+func (s DList[T]) MarshalBSONValue() (bsontype.Type, []byte, error) {
+	return bson.MarshalValue(listData(s.data))
 }
 
-// UnmarshalBSON bson反序列化
-func (s *DList[T]) UnmarshalBSON(data []byte) error {
-	var list []T
-	if err := bson.UnmarshalValue(bson.TypeArray, data, &list); err != nil {
+// UnmarshalBSONValue bson反序列化
+func (s *DList[T]) UnmarshalBSONValue(kind bsontype.Type, data []byte) error {
+	list, err := decodeBSON[[]T](kind, data)
+	if err != nil {
 		return err
 	}
 	s.init()
+	s.updateDirtyAll()
 	for _, v := range list {
 		s.Append(v)
 	}
@@ -239,7 +239,7 @@ func (s *DList[T]) BuildBson(m bson.M, preKey string) {
 		AddSetDirtyM(m, preKey, s)
 	} else {
 		for idx := range s.dirty {
-			AddSetDirtyM(m, MakeBsonKey(fmt.Sprintf("%d", idx), preKey), s.data[idx])
+			AddSetDirtyM(m, MakeBsonKey(strconv.FormatUint(idx, 10), preKey), s.data[idx])
 		}
 	}
 }

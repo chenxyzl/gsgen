@@ -1,14 +1,14 @@
 package internal
 
 import (
-	"fmt"
 	"go/ast"
 	"go/token"
 	"strconv"
 )
 
 // generateGetters 生成getter
-func generateGetters(file *ast.File, structTypeExpr *ast.Ident, field *ast.Field) {
+func generateGetters(ctx *genContext, file *ast.File, structTypeExpr *ast.Ident, field *ast.Field) {
+	recv := ctx.recv()
 	//经过检测，要么是基本类型的值类型，要么是struct的指针类型，且名字一定为1
 	fieldName := field.Names[0].Name
 	//getter
@@ -24,13 +24,13 @@ func generateGetters(file *ast.File, structTypeExpr *ast.Ident, field *ast.Field
 				},
 			},
 		},
-		Recv: recvS(structTypeExpr),
+		Recv: recvS(recv, structTypeExpr),
 		Body: &ast.BlockStmt{
 			List: []ast.Stmt{
 				&ast.ReturnStmt{
 					Results: []ast.Expr{
 						&ast.SelectorExpr{
-							X:   ast.NewIdent("s"),
+							X:   ast.NewIdent(recv),
 							Sel: ast.NewIdent(fieldName),
 						},
 					},
@@ -40,85 +40,34 @@ func generateGetters(file *ast.File, structTypeExpr *ast.Ident, field *ast.Field
 	})
 }
 
+// Both the setter and its child callback must pass the same bit mask.
+func dirtyMask(idx int) ast.Expr {
+	return &ast.BinaryExpr{
+		X:  &ast.CallExpr{Fun: ast.NewIdent("uint64"), Args: []ast.Expr{&ast.BasicLit{Kind: token.INT, Value: "1"}}},
+		Op: token.SHL,
+		Y:  &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(idx)},
+	}
+}
+
 // generateSetters 生成setter
-func generateSetters(file *ast.File, structTypeExpr *ast.Ident, field *ast.Field, idx int, exportSetter bool, needDirty bool) {
+func generateSetters(ctx *genContext, file *ast.File, structTypeExpr *ast.Ident, field *ast.Field, idx int, exportSetter bool, needDirty bool) {
+	recv := ctx.recv()
 	//经过检测，要么是基本类型的值类型，要么是struct的指针类型，且名字一定为1
 	fieldName := field.Names[0].Name
 	isBaseType := isBasicType1(field.Type)
 	//setter-body
 	var setterBody []ast.Stmt
-	//不是基本类型先设置value的Parent
+	target := &ast.SelectorExpr{X: ast.NewIdent(recv), Sel: ast.NewIdent(fieldName)}
 	if needDirty && !isBaseType {
-		setterBody = append(setterBody, []ast.Stmt{
-			&ast.IfStmt{ //field设置自己的dirtyIdx
-				If:   0,
-				Init: nil,
-				Cond: notNil("v"),
-				Body: &ast.BlockStmt{
-					List: []ast.Stmt{
-						&ast.ExprStmt{
-							X: &ast.CallExpr{
-								Fun: ast.NewIdent("v.SetParent"),
-								Args: []ast.Expr{
-									&ast.BasicLit{
-										Kind:  token.INT,
-										Value: strconv.Itoa(idx),
-									},
-									&ast.BasicLit{
-										Kind:  token.FUNC,
-										Value: "s.UpdateDirty",
-									},
-								},
-							},
-						},
-					},
-				},
-				Else: nil,
-			},
-		}...)
-	}
-
-	//其他通用语句
-	setterBody = append(setterBody,
-		&ast.AssignStmt{ //赋值
-			Lhs: []ast.Expr{
-				&ast.SelectorExpr{
-					X:   ast.NewIdent("s"),
-					Sel: ast.NewIdent(fieldName),
-				},
-			},
-			Tok: token.ASSIGN,
-			Rhs: []ast.Expr{
-				ast.NewIdent("v"),
-			},
-		})
-	//更新当前dirty
-	if needDirty {
-		setterBody = append(setterBody, &ast.ExprStmt{ //更新当前的dirty
-			X: &ast.CallExpr{
-				Fun: &ast.SelectorExpr{
-					X:   ast.NewIdent("s"),
-					Sel: ast.NewIdent("UpdateDirty"),
-				},
-				Args: []ast.Expr{
-					//&ast.BasicLit{
-					//	Kind:  token.INT,
-					//	Value: strconv.Itoa(idx),
-					//},
-					&ast.BinaryExpr{
-						X: &ast.BasicLit{
-							Kind:  token.INT,
-							Value: "1",
-						}, // 左操作数
-						Op: token.SHL, // 左移操作
-						Y: &ast.BasicLit{
-							Kind:  token.INT,
-							Value: fmt.Sprintf("%d", idx),
-						}, // 右操作数
-					},
-				},
-			},
-		})
+		setterBody = append(setterBody, &ast.ExprStmt{X: &ast.CallExpr{
+			Fun:  selector(recv, "DirtyModel", "ReplaceChild"),
+			Args: []ast.Expr{&ast.UnaryExpr{Op: token.AND, X: target}, ast.NewIdent("v"), dirtyMask(idx)},
+		}})
+	} else {
+		setterBody = append(setterBody, &ast.AssignStmt{Lhs: []ast.Expr{target}, Tok: token.ASSIGN, Rhs: []ast.Expr{ast.NewIdent("v")}})
+		if needDirty {
+			setterBody = append(setterBody, &ast.ExprStmt{X: &ast.CallExpr{Fun: selector(recv, "DirtyModel", "UpdateDirty"), Args: []ast.Expr{dirtyMask(idx)}}})
+		}
 	}
 	//setter方法体
 	file.Decls = append(file.Decls, &ast.FuncDecl{
@@ -133,7 +82,7 @@ func generateSetters(file *ast.File, structTypeExpr *ast.Ident, field *ast.Field
 				},
 			},
 		},
-		Recv: recvS(structTypeExpr),
+		Recv: recvS(recv, structTypeExpr),
 		Body: &ast.BlockStmt{
 			List: setterBody,
 		},
@@ -141,9 +90,10 @@ func generateSetters(file *ast.File, structTypeExpr *ast.Ident, field *ast.Field
 }
 
 // genString 生成string方法
-func genString(file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Field) {
+func genString(ctx *genContext, file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Field) {
+	recv := ctx.recv()
 	file.Decls = append(file.Decls, &ast.FuncDecl{
-		Recv: recvS(structTypeExpr),
+		Recv: recvS(recv, structTypeExpr),
 		Name: ast.NewIdent("String"),
 		Type: &ast.FuncType{
 			Params: &ast.FieldList{
@@ -157,18 +107,28 @@ func genString(file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Field) {
 		},
 		Body: &ast.BlockStmt{
 			List: []ast.Stmt{
+				&ast.IfStmt{
+					Cond: &ast.BinaryExpr{X: ast.NewIdent(recv), Op: token.EQL, Y: ast.NewIdent("nil")},
+					Body: &ast.BlockStmt{
+						List: []ast.Stmt{
+							&ast.ReturnStmt{
+								Results: []ast.Expr{&ast.BasicLit{Kind: token.STRING, Value: `"<nil>"`}},
+							},
+						},
+					},
+				},
 				&ast.AssignStmt{
 					Lhs: []ast.Expr{&ast.Ident{Name: "doc"}},
 					Tok: token.DEFINE,
 					Rhs: []ast.Expr{
-						buildUnnamedStructWithValue(fields),
+						buildUnnamedStructWithValue(recv, fields),
 					},
 				},
 				&ast.ReturnStmt{
 					Results: []ast.Expr{
 						&ast.CallExpr{
-							Fun:  ast.NewIdent("fmt.Sprintf"),
-							Args: []ast.Expr{ast.NewIdent("\"%v\""), &ast.UnaryExpr{Op: token.AND, X: ast.NewIdent("doc")}},
+							Fun:  selector("fmt", "Sprintf"),
+							Args: []ast.Expr{&ast.BasicLit{Kind: token.STRING, Value: "\"%v\""}, &ast.UnaryExpr{Op: token.AND, X: ast.NewIdent("doc")}},
 						},
 					},
 				},
@@ -177,10 +137,11 @@ func genString(file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Field) {
 	})
 }
 
-// genJsonMarshal 生成json的marshal
-func genJsonMarshal(file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Field) {
+// genJsonMarshal 生成json的marshal。使用值接收者使非指针值与指针均可按字段编码，nil 指针由 encoding/json 处理为 null。
+func genJsonMarshal(ctx *genContext, file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Field) {
+	recv := ctx.recv()
 	file.Decls = append(file.Decls, &ast.FuncDecl{
-		Recv: recvS(structTypeExpr),
+		Recv: recvVal(recv, structTypeExpr),
 		Name: ast.NewIdent("MarshalJSON"),
 		Type: &ast.FuncType{
 			Params: &ast.FieldList{
@@ -188,7 +149,7 @@ func genJsonMarshal(file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Fie
 			},
 			Results: &ast.FieldList{
 				List: []*ast.Field{
-					{Type: ast.NewIdent("[]byte")},
+					{Type: &ast.ArrayType{Elt: ast.NewIdent("byte")}},
 					{Type: ast.NewIdent("error")},
 				},
 			},
@@ -199,13 +160,13 @@ func genJsonMarshal(file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Fie
 					Lhs: []ast.Expr{&ast.Ident{Name: "doc"}},
 					Tok: token.DEFINE,
 					Rhs: []ast.Expr{
-						buildUnnamedStructWithValue(fields),
+						buildUnnamedStructWithValue(recv, fields),
 					},
 				},
 				&ast.ReturnStmt{
 					Results: []ast.Expr{
 						&ast.CallExpr{
-							Fun:  ast.NewIdent("json.Marshal"),
+							Fun:  selector("json", "Marshal"),
 							Args: []ast.Expr{ast.NewIdent("doc")},
 						},
 					},
@@ -216,27 +177,29 @@ func genJsonMarshal(file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Fie
 }
 
 // genJsonUnmarshal 生成json的Unmarshal
-func genJsonUnmarshal(file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Field, exportSetter bool) {
+func genJsonUnmarshal(ctx *genContext, file *ast.File, structTypeExpr *ast.Ident, fields []*ast.Field, exportSetter bool) {
+	recv := ctx.recv()
+	data := ctx.dataParam()
 	var setList []ast.Stmt
 	for _, field := range fields {
 		name := field.Names[0].Name //已提前检查
 		setList = append(setList, &ast.ExprStmt{
 			X: &ast.CallExpr{
-				Fun:  ast.NewIdent("s." + fieldNameToSetter(name, exportSetter)),
-				Args: []ast.Expr{&ast.SelectorExpr{X: ast.NewIdent("doc"), Sel: ast.NewIdent(fieldNameToBigFiled(name))}},
+				Fun:  selector(recv, fieldNameToSetter(name, exportSetter)),
+				Args: []ast.Expr{&ast.SelectorExpr{X: ast.NewIdent("doc"), Sel: ast.NewIdent(wireFieldName(fields, name))}},
 			},
 		})
 	}
 
 	f := &ast.FuncDecl{
-		Recv: recvS(structTypeExpr),
+		Recv: recvS(recv, structTypeExpr),
 		Name: ast.NewIdent("UnmarshalJSON"),
 		Type: &ast.FuncType{
 			Params: &ast.FieldList{
 				List: []*ast.Field{
 					{
-						Names: []*ast.Ident{ast.NewIdent("data")},
-						Type:  ast.NewIdent("[]byte"),
+						Names: []*ast.Ident{ast.NewIdent(data)},
+						Type:  &ast.ArrayType{Elt: ast.NewIdent("byte")},
 					},
 				},
 			},
@@ -262,8 +225,8 @@ func genJsonUnmarshal(file *ast.File, structTypeExpr *ast.Ident, fields []*ast.F
 						Lhs: []ast.Expr{&ast.Ident{Name: "err"}},
 						Tok: token.DEFINE,
 						Rhs: []ast.Expr{&ast.CallExpr{
-							Fun:  ast.NewIdent("json.Unmarshal"),
-							Args: []ast.Expr{ast.NewIdent("data"), &ast.UnaryExpr{Op: token.AND, X: ast.NewIdent("doc")}},
+							Fun:  selector("json", "Unmarshal"),
+							Args: []ast.Expr{ast.NewIdent(data), &ast.UnaryExpr{Op: token.AND, X: ast.NewIdent("doc")}},
 						}},
 					},
 					Cond: notNil("err"),
@@ -294,9 +257,10 @@ func genJsonUnmarshal(file *ast.File, structTypeExpr *ast.Ident, fields []*ast.F
 }
 
 // genClone 生成Clone方法,统一委托给gsmodel.Clone泛型helper
-func genClone(file *ast.File, structTypeExpr *ast.Ident) {
+func genClone(ctx *genContext, file *ast.File, structTypeExpr *ast.Ident) {
+	recv := ctx.recv()
 	file.Decls = append(file.Decls, &ast.FuncDecl{
-		Recv: recvS(structTypeExpr),
+		Recv: recvS(recv, structTypeExpr),
 		Name: ast.NewIdent("Clone"),
 		Type: &ast.FuncType{
 			Params: &ast.FieldList{
@@ -314,8 +278,8 @@ func genClone(file *ast.File, structTypeExpr *ast.Ident) {
 				&ast.ReturnStmt{
 					Results: []ast.Expr{
 						&ast.CallExpr{
-							Fun:  ast.NewIdent("gsmodel.Clone"),
-							Args: []ast.Expr{ast.NewIdent("s")},
+							Fun:  selector("gsmodel", "Clone"),
+							Args: []ast.Expr{ast.NewIdent(recv)},
 						},
 					},
 				},

@@ -7,11 +7,14 @@ import (
 	"go/format"
 	"go/token"
 	"os"
+	"path"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const ignoreNameTag = "`in:\"-\"`" //means ignore name, means inherit
@@ -25,8 +28,23 @@ func checkStructField(ctx *genContext, structNameIdent *ast.Ident, structType *a
 	if len(out) > maxFieldCount {
 		panic(fmt.Sprintf("类型:%v, 最多只能有%d可导出的字段(因脏标记限制),现在有:%d", structNameIdent, maxFieldCount, len(out)))
 	}
-	//类型检查
+	if withBson {
+		validateBSONFields(structNameIdent.Name, out)
+	}
+	// 不同 Unicode 标识符可能生成同一访问器。
+	names := make(map[string]string)
 	for _, field := range out {
+		name := field.Names[0].Name
+		accessor := firstUpper(name)
+		if prev, exists := names[accessor]; exists {
+			panic(fmt.Sprintf("类型:%s, 字段 %s 和 %s 的访问器重名", structNameIdent.Name, prev, name))
+		}
+		names[accessor] = name
+		if ptr, ok := field.Type.(*ast.StarExpr); needDirty && ok {
+			if id, ok := ptr.X.(*ast.Ident); ok && (isBasicType(id.Name) || invalidBuiltinKey(id.Name)) {
+				panic(fmt.Sprintf("类型:%s, 字段:%s, 脏模型不支持基础类型指针 *%s", structNameIdent.Name, name, id.Name))
+			}
+		}
 		checkFiledTypeLegal(ctx, structNameIdent.Name, field.Names[0].Name, field.Type, needDirty, ignoreCheckIdents)
 	}
 
@@ -41,34 +59,76 @@ func tagValue(field *ast.Field) string {
 	return field.Tag.Value
 }
 
-// getFieldTag 获取字段指定key的tag值(返回带引号的字符串字面量,如 "_id"),bool表示该tag是否存在且非空
-func getFieldTag(field *ast.Field, tagName string) (string, bool) {
-	if field.Tag == nil || field.Tag.Value == "" {
-		return "", false
-	}
-	tag := reflect.StructTag(strings.Trim(field.Tag.Value, "`"))
-	val, ok := tag.Lookup(tagName)
-	if !ok || val == "" {
-		return "", false
-	}
-	return strconv.Quote(val), true
+type bsonFieldTag struct {
+	name                               string
+	present, ignore, omitEmpty, inline bool
 }
 
-// isBsonIgnored 字段是否被标记为bson忽略(bson:"-")
-func isBsonIgnored(field *ast.Field) bool {
-	if field.Tag == nil || field.Tag.Value == "" {
-		return false
+func structTag(field *ast.Field) reflect.StructTag {
+	if field.Tag == nil {
+		return ""
 	}
-	tag := reflect.StructTag(strings.Trim(field.Tag.Value, "`"))
-	val, ok := tag.Lookup("bson")
-	return ok && val == "-"
+	raw, err := strconv.Unquote(field.Tag.Value)
+	if err != nil {
+		panic(err)
+	}
+	return reflect.StructTag(raw)
+}
+
+func parseBSONTag(field *ast.Field) bsonFieldTag {
+	raw, ok := structTag(field).Lookup("bson")
+	parts := strings.Split(raw, ",")
+	key := parts[0]
+	if key == "" && len(field.Names) > 0 {
+		name := field.Names[0].Name
+		if exported := firstUpper(name); ast.IsExported(exported) {
+			name = exported
+		}
+		key = strings.ToLower(name)
+	}
+	return bsonFieldTag{
+		name: key, present: ok, ignore: raw == "-",
+		omitEmpty: slices.Contains(parts[1:], "omitempty"),
+		inline:    slices.Contains(parts[1:], "inline"),
+	}
+}
+
+// 增量更新要求每个字段对应唯一、可直接拼接的 MongoDB 路径段。
+func validateBSONFields(model string, fields []*ast.Field) {
+	keys := make(map[string]string)
+	for _, field := range fields {
+		name := field.Names[0].Name
+		tag := parseBSONTag(field)
+		switch {
+		case !tag.present:
+			panic(fmt.Sprintf("类型:%s, 字段:%s, 缺少 bson 标签，如需忽略请设置为 %s", model, name, bsonIgnoreTag))
+		case tag.ignore:
+			continue
+		case tag.inline:
+			panic(fmt.Sprintf("类型:%s, 字段:%s, 增量更新不支持 bson inline", model, name))
+		case strings.ContainsAny(tag.name, ".\x00") || strings.HasPrefix(tag.name, "$"):
+			panic(fmt.Sprintf("类型:%s, 字段:%s, BSON 键 %q 不能用于增量更新路径", model, name, tag.name))
+		}
+		if prev, ok := keys[tag.name]; ok {
+			panic(fmt.Sprintf("类型:%s, 字段 %s 和 %s 的 BSON 键重复 %q", model, prev, name, tag.name))
+		}
+		keys[tag.name] = name
+	}
+}
+
+func selector(root string, fields ...string) ast.Expr {
+	var expr ast.Expr = ast.NewIdent(root)
+	for _, name := range fields {
+		expr = &ast.SelectorExpr{X: expr, Sel: ast.NewIdent(name)}
+	}
+	return expr
 }
 
 // bsonFields 过滤掉 bson:"-" 的字段,返回参与bson序列化的字段
 func bsonFields(fields []*ast.Field) []*ast.Field {
 	out := make([]*ast.Field, 0, len(fields))
 	for _, field := range fields {
-		if isBsonIgnored(field) {
+		if parseBSONTag(field).ignore {
 			continue
 		}
 		out = append(out, field)
@@ -78,38 +138,37 @@ func bsonFields(fields []*ast.Field) []*ast.Field {
 
 // isBasicType 根据类型名字判断是否基本类型
 func isBasicType(typeStr string) bool {
-	basicTypes := []string{
-		"int", "int8", "int16", "int32", "int64",
+	switch typeStr {
+	case "int", "int8", "int16", "int32", "int64",
 		"uint", "uint8", "uint16", "uint32", "uint64",
 		"float32", "float64",
 		"string", "bool",
-		"byte", "rune",
+		"byte", "rune":
+		return true
 	}
-	return slices.Contains(basicTypes, typeStr)
+	return false
 }
 
-func isIgnoreSelectorExpr(typ *ast.SelectorExpr, ignoreCheckIdents []string) (bool, string) {
+func isIgnoreSelectorExpr(typ *ast.SelectorExpr, ignoreCheckIdents []string, imports map[string]sourceImport) (bool, string) {
 	ident, ok := typ.X.(*ast.Ident)
 	if !ok {
 		return false, ""
 	}
-	suffix := "." + typ.Sel.Name
-	name := ident.Name + suffix
-
-	for _, s := range ignoreCheckIdents {
-		//
-		if strings.Contains(s, ".") { //特定包的类型
-			if strings.HasSuffix(s, name) {
-				return true, strings.TrimSuffix(s, suffix)
-			}
-		} else { //特定包
-			if strings.HasSuffix(s, ident.Name) {
-				return true, s
-			}
-		}
-
+	local := ident.Name
+	imp, ok := imports[local]
+	if !ok || imp.path == "" {
+		return false, ""
 	}
-
+	sel := typ.Sel.Name
+	typed := imp.path + "." + sel
+	base := path.Base(imp.path)
+	baseTyped := base + "." + sel
+	localTyped := local + "." + sel
+	for _, s := range ignoreCheckIdents {
+		if s == imp.path || s == typed || s == base || s == baseTyped || s == local || s == localTyped {
+			return true, imp.path
+		}
+	}
 	return false, ""
 }
 
@@ -121,22 +180,40 @@ func isBasicType1(expr ast.Expr) bool {
 	return false
 }
 
-// addImport 增加包名
-func addImport(genFile *ast.File, imports ...string) {
+// addImport 增加包名，支持可选别名。
+func addImport(genFile *ast.File, imports ...codeImport) {
 	// 添加导入语句
 	if len(imports) <= 0 {
 		return
 	}
-	slices.Sort(imports)
+	slices.SortFunc(imports, func(a, b codeImport) int {
+		if a.path != b.path {
+			if a.path < b.path {
+				return -1
+			}
+			return 1
+		}
+		if a.alias < b.alias {
+			return -1
+		}
+		if a.alias > b.alias {
+			return 1
+		}
+		return 0
+	})
 	imports = slices.Compact(imports) //去重,避免生成重复import导致编译失败
 	importSpecs := make([]ast.Spec, 0, len(imports))
-	for _, importPath := range imports {
-		importSpecs = append(importSpecs, &ast.ImportSpec{
+	for _, imp := range imports {
+		spec := &ast.ImportSpec{
 			Path: &ast.BasicLit{
 				Kind:  token.STRING,
-				Value: strconv.Quote(importPath),
+				Value: strconv.Quote(imp.path),
 			},
-		})
+		}
+		if imp.alias != "" {
+			spec.Name = ast.NewIdent(imp.alias)
+		}
+		importSpecs = append(importSpecs, spec)
 	}
 	var front = []ast.Decl{&ast.GenDecl{Tok: token.IMPORT, Specs: importSpecs}}
 	genFile.Decls = append(front, genFile.Decls...)
@@ -147,7 +224,8 @@ func firstUpper(s string) string {
 	if s == "" {
 		return ""
 	}
-	return strings.ToUpper(s[:1]) + s[1:]
+	r, n := utf8.DecodeRuneInString(s)
+	return string(unicode.ToUpper(r)) + s[n:]
 }
 
 // fieldNameToSetter 字段名字转Setter方法
@@ -164,18 +242,61 @@ func fieldNameToGetter(fieldName string) string {
 	return "Get" + firstUpper(fieldName)
 }
 
-// fieldNameToBigFiled 字段名字转首字母大写
-func fieldNameToBigFiled(fieldName string) string {
-	return firstUpper(fieldName)
+// 匿名结构体的序列化字段必须导出。特殊字段加前缀，并避开普通字段的导出名。
+func wireFieldName(fields []*ast.Field, name string) string {
+	candidate := firstUpper(name)
+	if ast.IsExported(candidate) {
+		return candidate
+	}
+	for {
+		candidate = "X" + candidate
+		if !slices.ContainsFunc(fields, func(f *ast.Field) bool { return firstUpper(f.Names[0].Name) == candidate }) {
+			return candidate
+		}
+	}
 }
 
-// recvS 构造方法的指针接收者列表: (s *T)
-func recvS(structTypeExpr *ast.Ident) *ast.FieldList {
+// 特殊字段的内部前缀不应出现在 JSON 或 BSON 中。
+func wireFieldTag(field *ast.Field) *ast.BasicLit {
+	name := field.Names[0].Name
+	if ast.IsExported(firstUpper(name)) {
+		return field.Tag
+	}
+	tag := structTag(field)
+	j := tag.Get("json")
+	if j == "" || strings.HasPrefix(j, ",") {
+		j = name + j
+	}
+	tags := "json:" + strconv.Quote(j)
+	if bt := parseBSONTag(field); bt.present {
+		b := tag.Get("bson")
+		if b == "" || strings.HasPrefix(b, ",") {
+			b = bt.name + b
+		}
+		tags += " bson:" + strconv.Quote(b)
+	}
+	return &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(tags)}
+}
+
+// recvS 构造方法的指针接收者列表: (recv *T)
+func recvS(recv string, structTypeExpr *ast.Ident) *ast.FieldList {
 	return &ast.FieldList{
 		List: []*ast.Field{
 			{
-				Names: []*ast.Ident{ast.NewIdent("s")},
+				Names: []*ast.Ident{ast.NewIdent(recv)},
 				Type:  &ast.StarExpr{X: structTypeExpr},
+			},
+		},
+	}
+}
+
+// recvVal 构造方法的值接收者列表: (recv T)
+func recvVal(recv string, structTypeExpr *ast.Ident) *ast.FieldList {
+	return &ast.FieldList{
+		List: []*ast.Field{
+			{
+				Names: []*ast.Ident{ast.NewIdent(recv)},
+				Type:  structTypeExpr,
 			},
 		},
 	}
@@ -196,9 +317,9 @@ func buildUnnamedStruct(fields []*ast.Field) *ast.StructType {
 	for _, field := range fields {
 		name := field.Names[0].Name //已提前检查
 		structFieldList = append(structFieldList, &ast.Field{
-			Names: []*ast.Ident{ast.NewIdent(fieldNameToBigFiled(name))},
+			Names: []*ast.Ident{ast.NewIdent(wireFieldName(fields, name))},
 			Type:  field.Type,
-			Tag:   field.Tag,
+			Tag:   wireFieldTag(field),
 		})
 	}
 	return &ast.StructType{
@@ -209,19 +330,21 @@ func buildUnnamedStruct(fields []*ast.Field) *ast.StructType {
 }
 
 // buildUnnamedStructWithValue 根据字段生成匿名struct且赋值
-func buildUnnamedStructWithValue(fields []*ast.Field) *ast.CompositeLit {
+func buildUnnamedStructWithValue(recv string, fields []*ast.Field) *ast.CompositeLit {
 	ret := &ast.CompositeLit{
 		Type: buildUnnamedStruct(fields),
 	}
 	for _, field := range fields {
-		ret.Elts = append(ret.Elts, &ast.SelectorExpr{X: ast.NewIdent("s"), Sel: ast.NewIdent(field.Names[0].Name)})
+		ret.Elts = append(ret.Elts, &ast.SelectorExpr{X: ast.NewIdent(recv), Sel: ast.NewIdent(field.Names[0].Name)})
 	}
 	return ret
 }
 
+const generatedHeader = "// Code generated by https://github.com/chenxyzl/gsgen; DO NOT EDIT."
+
 // addHeader 增加头文件
 func addHeader(buffer *bytes.Buffer, headAnnotations []string) {
-	buffer.WriteString("// Code generated by https://github.com/chenxyzl/gsgen; DO NOT EDIT.\n")
+	buffer.WriteString(generatedHeader + "\n")
 	fmt.Fprintf(buffer, "// gen_tools version: %s\n", Version)
 	fmt.Fprintf(buffer, "// generate time: %s\n", time.Now().Format("2006-01-02 15:04:05"))
 	for _, v := range headAnnotations {
@@ -275,7 +398,7 @@ func checkStructFieldBase(structName string, structType *ast.StructType, needDir
 			}
 			//tag检查:匿名DirtyModel必须被bson忽略(与命名字段共用同一判定)
 			if withBson {
-				if !isBsonIgnored(field) {
+				if !parseBSONTag(field).ignore {
 					panic(fmt.Sprintf("类型:%v, 字段:%v, tag必须包含%v 当前是:%v", structName, "DirtyModel", bsonIgnoreTag, tagValue(field)))
 				}
 			}
@@ -291,11 +414,8 @@ func checkStructFieldBase(structName string, structType *ast.StructType, needDir
 				panic(fmt.Sprintf("类型:%v,字段:%v, 必须为非导出的(即小写)", structName, fieldName))
 			}
 			//tag检查
-			if withBson && !isBsonIgnored(field) {
-				_, found := getFieldTag(field, "bson")
-				if !found {
-					panic(fmt.Sprintf("类型:%v, 字段:%v, 需要生成bson, 但是缺少tag.bson:, 如需忽略请设置为:%v", structName, field.Names[0].Name, bsonIgnoreTag))
-				}
+			if fieldName == "_" {
+				panic(fmt.Sprintf("类型:%s, 不支持空白标识符字段", structName))
 			}
 			out = append(out, field)
 		}
@@ -325,6 +445,15 @@ func checkFiledTypeLegal(ctx *genContext, structName string, fieldName string, f
 	}
 }
 
+// 命名键的底层类型由编译器按 MapKey 校验。
+func invalidBuiltinKey(name string) bool {
+	switch name {
+	case "bool", "float32", "float64", "complex64", "complex128", "uintptr", "any", "error", "comparable":
+		return true
+	}
+	return false
+}
+
 // checkFieldTypeLegalInStar 检查*指向的类型是否合法
 func checkFieldTypeLegalInStar(ctx *genContext, structName string, fieldName string, fieldType ast.Expr, needDirty bool, ignoreCheckIdents []string) {
 	switch typ := fieldType.(type) {
@@ -340,14 +469,23 @@ func checkFieldTypeLegalInStar(ctx *genContext, structName string, fieldName str
 		checkFiledTypeLegal(ctx, structName, fieldName, genType, needDirty, ignoreCheckIdents)
 	case *ast.IndexListExpr:
 		genType1, genType2 := mustGSMap(structName, fieldName, typ, needDirty)
-		checkFiledTypeLegal(ctx, structName, fieldName, genType1, needDirty, ignoreCheckIdents)
+		// 同包自定义键由 Go 编译器按 gsmodel.MapKey 校验底层类型。
+		if ident, ok := genType1.(*ast.Ident); !ok || invalidBuiltinKey(ident.Name) {
+			panic(fmt.Sprintf("类型:%v,字段:%v, Map 键必须是整数、字符串或同包命名类型", structName, fieldName))
+		}
 		checkFiledTypeLegal(ctx, structName, fieldName, genType2, needDirty, ignoreCheckIdents)
 	case *ast.SelectorExpr:
-		b, packageName := isIgnoreSelectorExpr(typ, ignoreCheckIdents)
+		b, importPath := isIgnoreSelectorExpr(typ, ignoreCheckIdents, ctx.sourceImports)
 		if !b {
+			if ident, ok := typ.X.(*ast.Ident); ok {
+				if ctx.sourceImports[ident.Name].path == "" {
+					panic(fmt.Sprintf("类型:%v,字段:%v, 无法解析导入包 %s，请在源文件 import 中为该包声明显式别名", structName, fieldName, ident.Name))
+				}
+			}
 			panic(fmt.Sprintf("类型:%v,字段:%v,不支持的外部类型", structName, fieldName))
 		}
-		ctx.markIgnorePackage(packageName)
+		ident, _ := typ.X.(*ast.Ident)
+		ident.Name = ctx.assignImport(importPath, ident.Name)
 	default:
 		panic(fmt.Sprintf("类型:%v,字段:%v, 类型不可用", structName, fieldName))
 	}
